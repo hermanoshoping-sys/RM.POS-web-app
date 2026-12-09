@@ -69,6 +69,15 @@ interface SyncDao {
     @Query("UPDATE sync_outbox SET status = 'PENDING', nextRetryAt = 0, updatedAt = :updatedAt WHERE status = 'FAILED'")
     suspend fun resetFailedOutboxForRetry(updatedAt: Long)
 
+    @Query("UPDATE sync_outbox SET status = 'PENDING', nextRetryAt = 0, updatedAt = :updatedAt WHERE status = 'SYNCING'")
+    suspend fun recoverStaleSyncingOutbox(updatedAt: Long)
+
+    @Query("SELECT COUNT(*) FROM sync_outbox WHERE entityType = :entityType AND localId = :localId AND status IN ('PENDING', 'FAILED', 'SYNCING')")
+    suspend fun hasPendingOutboxForEntity(entityType: String, localId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM sync_entity_mappings WHERE entityType = :entityType AND localId = :localId AND syncStatus = 'SYNCED'")
+    suspend fun isEntitySynced(entityType: String, localId: Long): Int
+
     @Query("SELECT COUNT(*) FROM sync_outbox WHERE status IN ('PENDING', 'SYNCING')")
     fun observePendingCount(): Flow<Int>
 

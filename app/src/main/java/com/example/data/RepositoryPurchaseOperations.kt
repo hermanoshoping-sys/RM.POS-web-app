@@ -347,7 +347,9 @@ internal class RepositoryPurchaseOperations(
                 type = "SUPPLIER_RETURN",
                 quantity = -roundedQty,
                 timestamp = System.currentTimeMillis(),
-                notes = "إرجاع بضاعة لمورد / Retour achat: PUR-$purchaseId"
+                notes = "إرجاع بضاعة لمورد / Retour achat: PUR-$purchaseId",
+                referenceType = "PURCHASE_RETURN",
+                referenceId = purchaseId
             )
         )
         if (supplierId > 0) {

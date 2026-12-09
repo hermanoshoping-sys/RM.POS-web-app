@@ -316,6 +316,11 @@ final class TenantController
                      VALUES (?, ?, ?, ?, "ACTIVE")'
                 )->execute([$merchantId, $uid, $roleCode, $customPerms]);
                 if ($storeId !== null) {
+                    $stChk = $pdo->prepare('SELECT id FROM stores WHERE id = ? AND merchant_id = ? LIMIT 1');
+                    $stChk->execute([$storeId, $merchantId]);
+                    if (!$stChk->fetchColumn()) {
+                        JsonResponse::error('TENANT_ISOLATION_DENIED', 'Selected store does not belong to this merchant.', 403);
+                    }
                     $pdo->prepare(
                         'INSERT INTO store_members (merchant_id, store_id, cloud_user_id, role_code, custom_permissions_json, status)
                          VALUES (?, ?, ?, ?, ?, "ACTIVE")'

@@ -14,12 +14,59 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class ManagerSessionStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("rmpos_manager_session", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("rmpos_manager_session", Context.MODE_PRIVATE)
+
+    private fun getOrCreateKey(): javax.crypto.SecretKey {
+        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val alias = "RMPOS_MANAGER_TOKEN_KEY"
+        if (!ks.containsAlias(alias)) {
+            val gen = javax.crypto.KeyGenerator.getInstance(
+                android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
+                "AndroidKeyStore"
+            )
+            gen.init(
+                android.security.keystore.KeyGenParameterSpec.Builder(
+                    alias,
+                    android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+            )
+            gen.generateKey()
+        }
+        return (ks.getEntry(alias, null) as java.security.KeyStore.SecretKeyEntry).secretKey
+    }
+
+    private fun encryptToken(plain: String): String {
+        if (plain.isBlank()) return ""
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = android.util.Base64.encodeToString(cipher.iv, android.util.Base64.NO_WRAP)
+        val ct = android.util.Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), android.util.Base64.NO_WRAP)
+        return "enc_v1:$iv:$ct"
+    }
+
+    private fun decryptToken(stored: String?): String {
+        if (stored.isNullOrBlank()) return ""
+        if (!stored.startsWith("enc_v1:")) return stored
+        val parts = stored.removePrefix("enc_v1:").split(":")
+        if (parts.size != 2) return ""
+        return runCatching {
+            val iv = android.util.Base64.decode(parts[0], android.util.Base64.NO_WRAP)
+            val ct = android.util.Base64.decode(parts[1], android.util.Base64.NO_WRAP)
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, getOrCreateKey(), javax.crypto.spec.GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
 
     fun load(): ManagerSession = ManagerSession(
         baseUrl = prefs.getString("base_url", "").orEmpty(),
-        accessToken = prefs.getString("access_token", "").orEmpty(),
-        refreshToken = prefs.getString("refresh_token", "").orEmpty(),
+        accessToken = decryptToken(prefs.getString("access_token", "")),
+        refreshToken = decryptToken(prefs.getString("refresh_token", "")),
         email = prefs.getString("email", "").orEmpty(),
         fullName = prefs.getString("full_name", "").orEmpty(),
         role = prefs.getString("role", "").orEmpty()
@@ -28,8 +75,8 @@ class ManagerSessionStore(context: Context) {
     fun save(session: ManagerSession) {
         prefs.edit()
             .putString("base_url", session.baseUrl.trim().trimEnd('/'))
-            .putString("access_token", session.accessToken)
-            .putString("refresh_token", session.refreshToken)
+            .putString("access_token", encryptToken(session.accessToken))
+            .putString("refresh_token", encryptToken(session.refreshToken))
             .putString("email", session.email)
             .putString("full_name", session.fullName)
             .putString("role", session.role)

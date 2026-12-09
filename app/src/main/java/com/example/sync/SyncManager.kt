@@ -267,9 +267,15 @@ class SyncManager(
                 val supUuid = if (sp.supplierId > 0L) database.syncDao().getMappingByLocal("SUPPLIER", sp.supplierId)?.uuid else null
                 SyncPayloadCodec.encodeSupplierPayment(sp, supUuid)
             } ?: """{"local_id":$localId}"""
+            "STOCK_MOVEMENT" -> dao.getAllStockMovementsList().firstOrNull { it.id == localId }?.let { sm ->
+                val prodUuid = if (sm.productId > 0L) database.syncDao().getMappingByLocal("PRODUCT", sm.productId)?.uuid else null
+                SyncPayloadCodec.encodeStockMovement(sm, prodUuid)
+            } ?: """{"local_id":$localId}"""
             "INVENTORY" -> database.stocktakingDao().getAllInventoriesList().firstOrNull { it.id == localId }
                 ?.let { SyncPayloadCodec.encodeInventory(it) } ?: """{"local_id":$localId}"""
             "SETTINGS" -> dao.getSettings()?.let { SyncPayloadCodec.encodeSettings(it) } ?: "{}"
+            "AUDIT_LOG" -> dao.getAllAuditLogsList().firstOrNull { it.id == localId }
+                ?.let { SyncPayloadCodec.encodeAuditLog(it) } ?: """{"local_id":$localId}"""
             else -> return
         }
 

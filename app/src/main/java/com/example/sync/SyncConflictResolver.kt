@@ -63,6 +63,8 @@ object SyncConflictResolver {
         val reason = when (code) {
             "INVOICE_NUMBER_COLLISION" ->
                 "تعارض رقم فاتورة بين جهازين (${op.entityType}) — يُمنع الاستبدال التلقائي للحفاظ على السجل المحاسبي."
+            "POSTED_INVOICE_IMMUTABLE" ->
+                "الفاتورة المرحلة محمية ضد التعديل المباشر (${op.entityType}) — يرجى استخدام عملية إلغاء أو إرجاع أو تسوية مستقلة."
             "PRODUCT_VERSION_MISMATCH" ->
                 "تعارض إصدار منتج (${op.entityUuid}) — تم تعديل المنتج من جهاز آخر."
             else ->

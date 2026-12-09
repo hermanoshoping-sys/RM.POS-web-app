@@ -186,7 +186,7 @@ final class CommerceController
     public static function listPurchases(): never
     {
         $user = AuthMiddleware::authenticate();
-        $scope = self::scopeFilters($user, 'purchases.manage');
+        $scope = self::scopeFilters($user, 'finance.view');
         $pdo = Connection::get();
 
         $sql = "SELECT pp.*, m.name AS merchant_name, st.name AS store_name
@@ -206,7 +206,8 @@ final class CommerceController
         $sql .= ' ORDER BY pp.timestamp_ms DESC LIMIT 150';
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
-        JsonResponse::send(['ok' => true, 'purchases' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        JsonResponse::send(['ok' => true, 'items' => $rows, 'purchases' => $rows]);
     }
 
     public static function listProducts(): never

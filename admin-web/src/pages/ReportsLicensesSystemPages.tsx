@@ -45,7 +45,7 @@ export const ReportsPage: React.FC<{
   };
 
   const totalSales = sales.filter((s) => !s.is_voided).reduce((a, b) => a + Number(b.total_amount_cents || 0), 0);
-  const totalPurchases = purchases.filter((p) => !p.is_voided).reduce((a, b) => a + Number(p.total_amount_cents || 0), 0);
+  const totalPurchases = purchases.filter((p) => !p.is_voided).reduce((a, b) => a + Number(b.total_amount_cents || 0), 0);
 
   return (
     <div className="card">

@@ -27,6 +27,30 @@ class PosRepository(
             .onFailure { logError("Sync outbox enqueue skipped for $entityType#$localId", it) }
     }
 
+    private suspend fun notifyStockMovementsForReference(referenceType: String, referenceId: Long) {
+        if (onLocalMutation == null || referenceId <= 0L) return
+        val movements = appDao.getStockMovementsByReference(referenceType, referenceId)
+        for (movement in movements) {
+            notifySyncMutation("STOCK_MOVEMENT", movement.id, "CREATE")
+        }
+    }
+
+    /**
+     * Phase 2 Financial Protection:
+     * Once a sale or purchase invoice has been posted/synced to the cloud ledger,
+     * direct destructive edits or hard deletions are blocked.
+     * Accounting corrections must go through independent VOID, RETURN, or SETTLE operations.
+     */
+    private suspend fun requireInvoiceNotPostedToCloud(entityType: String, localId: Long) {
+        if (localId <= 0L) return
+        val isSynced = database?.syncDao()?.isEntitySynced(entityType, localId) ?: 0
+        if (isSynced > 0) {
+            throw IllegalStateException(
+                "لا يمكن تعديل أو حذف فاتورة مرحلة للسحابة مباشرة حفاظاً على السجل المالي؛ يرجى استخدام عملية الإلغاء أو الإرجاع أو التسوية المستقلة."
+            )
+        }
+    }
+
     suspend fun <T> runInTransaction(block: suspend () -> T): T {
         return try {
             val db = database
@@ -295,14 +319,28 @@ class PosRepository(
     suspend fun getPurchaseItems(purchaseId: Long): List<PurchaseItemEntity> = appDao.getPurchaseItems(purchaseId)
     suspend fun recordPurchaseInvoice(purchase: PurchaseEntity, items: List<PurchaseItemEntity>, currentUser: UserEntity? = null): Long {
         val purchaseId = purchaseOps.recordPurchaseInvoice(purchase, items, currentUser)
-        if (purchaseId > 0L) notifySyncMutation("PURCHASE", purchaseId, "CREATE")
+        if (purchaseId > 0L) {
+            notifySyncMutation("PURCHASE", purchaseId, "CREATE")
+            items.map { it.productId }.distinct().forEach { notifySyncMutation("PRODUCT", it, "UPSERT") }
+            notifyStockMovementsForReference("PURCHASE", purchaseId)
+            if (purchase.supplierId > 0L) notifySyncMutation("SUPPLIER", purchase.supplierId, "UPSERT")
+            appDao.getSupplierPaymentsByPurchaseId(purchaseId).forEach { pay ->
+                notifySyncMutation("SUPPLIER_PAYMENT", pay.id, "CREATE")
+            }
+        }
         return purchaseId
     }
     suspend fun voidPurchaseInvoice(purchaseId: Long) {
+        val existing = appDao.getPurchaseById(purchaseId)
+        val items = appDao.getPurchaseItems(purchaseId)
         purchaseOps.voidPurchaseInvoice(purchaseId)
         notifySyncMutation("PURCHASE", purchaseId, "VOID")
+        items.map { it.productId }.distinct().forEach { notifySyncMutation("PRODUCT", it, "UPSERT") }
+        notifyStockMovementsForReference("PURCHASE", purchaseId)
+        if ((existing?.supplierId ?: 0L) > 0L) notifySyncMutation("SUPPLIER", existing!!.supplierId, "UPSERT")
     }
     suspend fun updatePurchaseInvoice(updatedPurchase: PurchaseEntity, updatedItems: List<PurchaseItemEntity>, recordPaymentDelta: Boolean = false) {
+        requireInvoiceNotPostedToCloud("PURCHASE", updatedPurchase.id)
         purchaseOps.updatePurchaseInvoice(updatedPurchase, updatedItems, recordPaymentDelta)
         notifySyncMutation("PURCHASE", updatedPurchase.id, "UPDATE")
     }
@@ -310,9 +348,11 @@ class PosRepository(
         val payment = purchaseOps.settlePurchaseInvoice(purchaseId, amountCents, paymentMethod, notes, cashierName)
         notifySyncMutation("PURCHASE", purchaseId, "SETTLE")
         notifySyncMutation("SUPPLIER_PAYMENT", payment.id, "CREATE")
+        if (payment.supplierId > 0L) notifySyncMutation("SUPPLIER", payment.supplierId, "UPSERT")
         return payment
     }
     suspend fun deletePurchaseInvoice(purchaseId: Long, currentUser: UserEntity? = null) {
+        requireInvoiceNotPostedToCloud("PURCHASE", purchaseId)
         purchaseOps.deletePurchaseInvoice(purchaseId, currentUser)
         notifySyncMutation("PURCHASE", purchaseId, "DELETE")
     }
@@ -320,6 +360,8 @@ class PosRepository(
         purchaseOps.recordSupplierReturn(purchaseId, productId, productName, quantity, returnAmount, supplierId)
         notifySyncMutation("PURCHASE", purchaseId, "RETURN")
         notifySyncMutation("PRODUCT", productId, "UPSERT")
+        notifyStockMovementsForReference("PURCHASE_RETURN", purchaseId)
+        if (supplierId > 0L) notifySyncMutation("SUPPLIER", supplierId, "UPSERT")
     }
     suspend fun updatePurchaseTimestamp(purchaseId: Long, newTimestamp: Long) {
         purchaseOps.updatePurchaseTimestamp(purchaseId, newTimestamp)
@@ -342,6 +384,11 @@ class PosRepository(
         val saved = salesOps.recordSaleInvoice(sale, items, currentUser)
         notifySyncMutation("SALE", saved.id, "CREATE")
         items.map { it.productId }.distinct().forEach { notifySyncMutation("PRODUCT", it, "UPSERT") }
+        notifyStockMovementsForReference("SALE", saved.id)
+        if (saved.customerId > 0L) notifySyncMutation("CUSTOMER", saved.customerId, "UPSERT")
+        appDao.getCustomerPaymentsBySaleId(saved.id).forEach { pay ->
+            notifySyncMutation("CUSTOMER_PAYMENT", pay.id, "CREATE")
+        }
         return saved
     }
     suspend fun createOrder(order: OrderEntity, items: List<OrderItemEntity>): OrderEntity = salesOps.createOrder(order, items)
@@ -354,10 +401,16 @@ class PosRepository(
     fun getProductsByCategory(catId: Long): Flow<List<ProductEntity>> = appDao.getProductsByCategory(catId)
 
     suspend fun voidSaleInvoice(saleId: Long) {
+        val existing = appDao.getSaleById(saleId)
+        val items = appDao.getSaleItems(saleId)
         salesSettlementOps.voidSaleInvoice(saleId)
         notifySyncMutation("SALE", saleId, "VOID")
+        items.map { it.productId }.distinct().forEach { notifySyncMutation("PRODUCT", it, "UPSERT") }
+        notifyStockMovementsForReference("SALE", saleId)
+        if ((existing?.customerId ?: 0L) > 0L) notifySyncMutation("CUSTOMER", existing!!.customerId, "UPSERT")
     }
     suspend fun updateSaleInvoice(updatedSale: SaleEntity, updatedItems: List<SaleItemEntity>, recordPaymentDelta: Boolean = false) {
+        requireInvoiceNotPostedToCloud("SALE", updatedSale.id)
         salesSettlementOps.updateSaleInvoice(updatedSale, updatedItems, recordPaymentDelta)
         notifySyncMutation("SALE", updatedSale.id, "UPDATE")
     }
@@ -365,6 +418,7 @@ class PosRepository(
         val payment = salesSettlementOps.settleSaleInvoice(saleId, amountCents, paymentMethod, notes, cashierName)
         notifySyncMutation("SALE", saleId, "SETTLE")
         notifySyncMutation("CUSTOMER_PAYMENT", payment.id, "CREATE")
+        if (payment.customerId > 0L) notifySyncMutation("CUSTOMER", payment.customerId, "UPSERT")
         return payment
     }
     suspend fun updateSaleTimestamp(saleId: Long, newTimestamp: Long) {
@@ -381,6 +435,7 @@ class PosRepository(
         notifySyncMutation("SALE", saleId, "UPDATE")
     }
     suspend fun deleteSaleInvoice(saleId: Long, currentUser: UserEntity? = null) {
+        requireInvoiceNotPostedToCloud("SALE", saleId)
         salesSettlementOps.deleteSaleInvoice(saleId, currentUser)
         notifySyncMutation("SALE", saleId, "DELETE")
     }
@@ -390,6 +445,8 @@ class PosRepository(
         salesSettlementOps.recordCustomerReturn(saleId, productId, productName, quantity, refundAmount, isCreditRefund, customerId)
         notifySyncMutation("SALE", saleId, "RETURN")
         notifySyncMutation("PRODUCT", productId, "UPSERT")
+        notifyStockMovementsForReference("SALE_RETURN", saleId)
+        if (customerId > 0L) notifySyncMutation("CUSTOMER", customerId, "UPSERT")
     }
 
     // --- EXPENSES, SETTINGS & METRICS ---
@@ -595,6 +652,11 @@ class PosRepository(
     ): InventoryEntity {
         val approved = requireStocktakingOps().approveAndApplyInventory(inventoryId, reason, currentUser)
         notifySyncMutation("INVENTORY", approved.id, "APPROVE")
+        stocktakingDao?.getAdjustmentsForInventoryList(approved.id)
+            ?.map { it.productId }
+            ?.distinct()
+            ?.forEach { notifySyncMutation("PRODUCT", it, "UPSERT") }
+        notifyStockMovementsForReference("INVENTORY", approved.id)
         return approved
     }
 

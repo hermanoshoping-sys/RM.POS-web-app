@@ -12,11 +12,15 @@ use RmPos\Cloud\Services\AuditService;
 
 /**
  * Bidirectional Offline-First Sync Controller:
- * - POST /api/v1/sync/push  : Atomic transaction per batch with idempotency_key deduplication,
- *                             append-only financial ledger enforcement (NEVER blind LWW on sales/purchases/payments),
- *                             and real-time notification emission.
- * - GET  /api/v1/sync/pull  : Cursor-based incremental delta feed scoped strictly to merchant_id + store_id.
- * - POST /api/v1/sync/migrate-snapshot : Resumable legacy Room migration batch endpoint with count & cent-sum verification.
+ * - POST /api/v1/sync/push      : Atomic transaction per batch with idempotency_key deduplication,
+ *                                 operation-level RBAC enforcement, strict posted-invoice immutability
+ *                                 (NEVER silent LWW or financial tampering on posted invoices),
+ *                                 and real-time notification emission.
+ * - GET  /api/v1/sync/pull      : Cursor-based incremental delta feed for ALL store entities
+ *                                 (including sale/purchase line items & stock movements) strictly
+ *                                 scoped to merchant_id + store_id.
+ * - GET  /api/v1/sync/migration-summary : Verifies post-migration counts, cent totals, debts & stock.
+ * - GET  /api/v1/sync/reconcile : Financial & inventory reconciliation totals for device-vs-cloud checks.
  */
 final class SyncController
 {
@@ -40,9 +44,11 @@ final class SyncController
             JsonResponse::error('INVALID_PAYLOAD', 'operations must be a JSON array.', 400);
         }
 
-        $results = Connection::transaction(function (PDO $pdo) use ($merchantId, $storeId, $deviceId, $operations): array {
+        $results = Connection::transaction(function (PDO $pdo) use ($user, $scope, $merchantId, $storeId, $deviceId, $operations): array {
             $applied = [];
             $maxSeq = self::nextSequence($pdo, $merchantId, $storeId);
+            $roleCode = (string) ($scope['role_code'] ?? 'CASHIER');
+            $customPermsJson = self::loadCustomPermissions($pdo, $user, $merchantId, $storeId);
 
             foreach ($operations as $op) {
                 $opUuid = trim((string) ($op['operation_uuid'] ?? JsonResponse::uuidV4()));
@@ -57,7 +63,7 @@ final class SyncController
                     continue;
                 }
 
-                // 1. Strict idempotency check prevents duplicate invoices or stock movements on network retry
+                // 1. Strict idempotency check prevents duplicate invoices, payments, or stock movements on retry
                 $dupStmt = $pdo->prepare(
                     'SELECT status, server_sequence FROM sync_operations WHERE merchant_id = ? AND store_id = ? AND idempotency_key = ? LIMIT 1'
                 );
@@ -71,6 +77,20 @@ final class SyncController
                         'server_sequence' => (int) $existingOp['server_sequence'],
                     ];
                     continue;
+                }
+
+                // 2. Operation-level RBAC check (Manager vs Accountant vs Cashier)
+                if (empty($user['is_platform_admin'])) {
+                    $requiredPerm = self::requiredPermissionForOperation($entityType, $action, $payload);
+                    if ($requiredPerm !== null && !AuthMiddleware::hasPermission($pdo, $roleCode, $customPermsJson, $requiredPerm)) {
+                        $applied[] = [
+                            'operation_uuid' => $opUuid,
+                            'idempotency_key' => $idemKey,
+                            'status' => 'REJECTED',
+                            'error' => "PERMISSION_DENIED: {$requiredPerm}",
+                        ];
+                        continue;
+                    }
                 }
 
                 $maxSeq++;
@@ -127,26 +147,42 @@ final class SyncController
 
         $merchantId = (int) $scope['merchant_id'];
         $storeId = (int) ($scope['store_id'] ?? 0);
+        if ($storeId <= 0) {
+            JsonResponse::error('STORE_REQUIRED', 'store_id is required for sync pull.', 400);
+        }
+
         $sinceSeq = max(0, (int) ($_GET['since'] ?? 0));
         $limit = min(500, max(1, (int) ($_GET['limit'] ?? 200)));
         $deviceId = strtoupper(trim((string) ($_GET['device_id'] ?? $user['device_hardware_id'] ?? '')));
 
         $pdo = Connection::get();
+
+        $sales = self::fetchDeltas($pdo, 'pos_sales', $merchantId, $storeId, $sinceSeq, $limit);
+        $sales = self::attachSaleItems($pdo, $sales);
+
+        $purchases = self::fetchDeltas($pdo, 'pos_purchases', $merchantId, $storeId, $sinceSeq, $limit);
+        $purchases = self::attachPurchaseItems($pdo, $purchases);
+
         $deltas = [
             'categories' => self::fetchDeltas($pdo, 'pos_categories', $merchantId, $storeId, $sinceSeq, $limit),
             'products' => self::fetchDeltas($pdo, 'pos_products', $merchantId, $storeId, $sinceSeq, $limit),
             'customers' => self::fetchDeltas($pdo, 'pos_customers', $merchantId, $storeId, $sinceSeq, $limit),
             'suppliers' => self::fetchDeltas($pdo, 'pos_suppliers', $merchantId, $storeId, $sinceSeq, $limit),
-            'sales' => self::fetchDeltas($pdo, 'pos_sales', $merchantId, $storeId, $sinceSeq, $limit),
-            'purchases' => self::fetchDeltas($pdo, 'pos_purchases', $merchantId, $storeId, $sinceSeq, $limit),
+            'sales' => $sales,
+            'purchases' => $purchases,
             'expenses' => self::fetchDeltas($pdo, 'pos_expenses', $merchantId, $storeId, $sinceSeq, $limit),
             'customer_payments' => self::fetchDeltas($pdo, 'pos_customer_payments', $merchantId, $storeId, $sinceSeq, $limit),
             'supplier_payments' => self::fetchDeltas($pdo, 'pos_supplier_payments', $merchantId, $storeId, $sinceSeq, $limit),
+            'stock_movements' => self::fetchDeltas($pdo, 'pos_stock_movements', $merchantId, $storeId, $sinceSeq, $limit),
             'inventories' => self::fetchDeltas($pdo, 'pos_inventories', $merchantId, $storeId, $sinceSeq, $limit),
         ];
 
         $nextSeq = $sinceSeq;
+        $hasMore = false;
         foreach ($deltas as $rows) {
+            if (count($rows) >= $limit) {
+                $hasMore = true;
+            }
             foreach ($rows as $r) {
                 $seq = (int) ($r['server_sequence'] ?? 0);
                 if ($seq > $nextSeq) {
@@ -168,12 +204,13 @@ final class SyncController
             'server_time_ms' => JsonResponse::nowMs(),
             'since' => $sinceSeq,
             'next_cursor' => $nextSeq,
+            'has_more' => $hasMore,
             'deltas' => $deltas,
         ]);
     }
 
     /**
-     * Verifies post-migration record counts and cent totals for legacy Room -> Cloud migration.
+     * Verifies post-migration record counts and cent totals (including debts & stock) for legacy Room -> Cloud migration.
      */
     public static function verifyMigrationSummary(): never
     {
@@ -185,21 +222,74 @@ final class SyncController
         $m = (int) $scope['merchant_id'];
         $s = (int) ($scope['store_id'] ?? 0);
 
+        JsonResponse::send(['ok' => true] + self::computeStoreFinancialSnapshot($pdo, $m, $s));
+    }
+
+    /**
+     * Dedicated financial & inventory reconciliation endpoint comparing cashbox, debts, sales,
+     * purchases, expenses, and stock totals between any POS terminal and the cloud database.
+     */
+    public static function reconcile(): never
+    {
+        $user = AuthMiddleware::authenticate();
+        $reqMerchant = isset($_GET['merchant_id']) ? (int) $_GET['merchant_id'] : null;
+        $reqStore = isset($_GET['store_id']) ? (int) $_GET['store_id'] : null;
+        $scope = AuthMiddleware::requirePermission($user, 'sync.execute', $reqMerchant, $reqStore, true);
+        $pdo = Connection::get();
+        $m = (int) $scope['merchant_id'];
+        $s = (int) ($scope['store_id'] ?? 0);
+
+        JsonResponse::send([
+            'ok' => true,
+            'server_time_ms' => JsonResponse::nowMs(),
+            'merchant_id' => $m,
+            'store_id' => $s,
+        ] + self::computeStoreFinancialSnapshot($pdo, $m, $s));
+    }
+
+    /** @return array<string, mixed> */
+    private static function computeStoreFinancialSnapshot(PDO $pdo, int $m, int $s): array
+    {
         $countOf = function (string $table) use ($pdo, $m, $s): int {
             $st = $pdo->prepare("SELECT COUNT(*) FROM {$table} WHERE merchant_id = ? AND store_id = ?");
             $st->execute([$m, $s]);
             return (int) $st->fetchColumn();
         };
 
-        $salesSum = $pdo->prepare('SELECT COALESCE(SUM(total_amount_cents), 0) FROM pos_sales WHERE merchant_id = ? AND store_id = ? AND is_voided = 0');
-        $salesSum->execute([$m, $s]);
-        $purchasesSum = $pdo->prepare('SELECT COALESCE(SUM(total_amount_cents), 0) FROM pos_purchases WHERE merchant_id = ? AND store_id = ? AND is_voided = 0');
-        $purchasesSum->execute([$m, $s]);
-        $expensesSum = $pdo->prepare('SELECT COALESCE(SUM(amount_cents), 0) FROM pos_expenses WHERE merchant_id = ? AND store_id = ? AND deleted_at IS NULL');
-        $expensesSum->execute([$m, $s]);
+        $salesStmt = $pdo->prepare(
+            'SELECT COALESCE(SUM(total_amount_cents), 0) AS total_c, COALESCE(SUM(paid_amount_cents), 0) AS paid_c
+             FROM pos_sales WHERE merchant_id = ? AND store_id = ? AND is_voided = 0'
+        );
+        $salesStmt->execute([$m, $s]);
+        $salesRow = $salesStmt->fetch(PDO::FETCH_ASSOC) ?: ['total_c' => 0, 'paid_c' => 0];
 
-        JsonResponse::send([
-            'ok' => true,
+        $purStmt = $pdo->prepare(
+            'SELECT COALESCE(SUM(total_amount_cents), 0) AS total_c, COALESCE(SUM(paid_amount_cents), 0) AS paid_c
+             FROM pos_purchases WHERE merchant_id = ? AND store_id = ? AND is_voided = 0'
+        );
+        $purStmt->execute([$m, $s]);
+        $purRow = $purStmt->fetch(PDO::FETCH_ASSOC) ?: ['total_c' => 0, 'paid_c' => 0];
+
+        $expStmt = $pdo->prepare('SELECT COALESCE(SUM(amount_cents), 0) FROM pos_expenses WHERE merchant_id = ? AND store_id = ? AND deleted_at IS NULL');
+        $expStmt->execute([$m, $s]);
+        $expensesCents = (int) $expStmt->fetchColumn();
+
+        $custDebtStmt = $pdo->prepare('SELECT COALESCE(SUM(balance_cents), 0) FROM pos_customers WHERE merchant_id = ? AND store_id = ? AND deleted_at IS NULL');
+        $custDebtStmt->execute([$m, $s]);
+        $customerDebtsCents = (int) $custDebtStmt->fetchColumn();
+
+        $supDebtStmt = $pdo->prepare('SELECT COALESCE(SUM(debt_balance_cents), 0) FROM pos_suppliers WHERE merchant_id = ? AND store_id = ? AND deleted_at IS NULL');
+        $supDebtStmt->execute([$m, $s]);
+        $supplierDebtsCents = (int) $supDebtStmt->fetchColumn();
+
+        $stockStmt = $pdo->prepare('SELECT COALESCE(SUM(current_stock), 0) FROM pos_products WHERE merchant_id = ? AND store_id = ? AND deleted_at IS NULL');
+        $stockStmt->execute([$m, $s]);
+        $totalStockUnits = (float) $stockStmt->fetchColumn();
+
+        $paidSales = (int) $salesRow['paid_c'];
+        $paidPurchases = (int) $purRow['paid_c'];
+
+        return [
             'counts' => [
                 'categories' => $countOf('pos_categories'),
                 'products' => $countOf('pos_products'),
@@ -215,11 +305,56 @@ final class SyncController
                 'audit_logs' => $countOf('pos_audit_logs'),
             ],
             'totals_cents' => [
-                'active_sales_cents' => (int) $salesSum->fetchColumn(),
-                'active_purchases_cents' => (int) $purchasesSum->fetchColumn(),
-                'expenses_cents' => (int) $expensesSum->fetchColumn(),
+                'active_sales_cents' => (int) $salesRow['total_c'],
+                'paid_sales_cents' => $paidSales,
+                'active_purchases_cents' => (int) $purRow['total_c'],
+                'paid_purchases_cents' => $paidPurchases,
+                'expenses_cents' => $expensesCents,
+                'customer_debts_cents' => $customerDebtsCents,
+                'supplier_debts_cents' => $supplierDebtsCents,
+                'net_cash_flow_cents' => $paidSales - $paidPurchases - $expensesCents,
             ],
-        ]);
+            'inventory' => [
+                'total_stock_units' => round($totalStockUnits, 4),
+            ],
+        ];
+    }
+
+    private static function requiredPermissionForOperation(string $entityType, string $action, array $payload): ?string
+    {
+        return match ($entityType) {
+            'SALE' => match ($action) {
+                'CREATE', 'UPSERT', 'SETTLE' => 'sales.create',
+                'VOID', 'RETURN', 'UPDATE', 'DELETE' => 'sales.edit_void',
+                default => 'sales.create',
+            },
+            'PURCHASE' => 'purchases.manage',
+            'PRODUCT', 'CATEGORY', 'INVENTORY' => ($action === 'UPSERT' && isset($payload['from_sale'])) ? 'sales.create' : 'inventory.manage',
+            'STOCK_MOVEMENT' => (strtoupper((string) ($payload['reference_type'] ?? '')) === 'SALE' && strtoupper((string) ($payload['type'] ?? '')) === 'SALE')
+                ? 'sales.create'
+                : 'inventory.manage',
+            'CUSTOMER' => 'sales.create',
+            'CUSTOMER_PAYMENT' => 'sales.create',
+            'SUPPLIER' => 'purchases.manage',
+            'SUPPLIER_PAYMENT', 'EXPENSE' => 'finance.manage',
+            'SETTINGS' => 'stores.manage',
+            'AUDIT_LOG' => 'sync.execute',
+            default => 'sync.execute',
+        };
+    }
+
+    private static function loadCustomPermissions(PDO $pdo, array $user, int $merchantId, int $storeId): ?string
+    {
+        $st = $pdo->prepare('SELECT custom_permissions_json FROM store_members WHERE merchant_id = ? AND store_id = ? AND cloud_user_id = ? AND status = "ACTIVE" LIMIT 1');
+        $st->execute([$merchantId, $storeId, (int) $user['id']]);
+        $val = $st->fetchColumn();
+        if (is_string($val) && $val !== '') {
+            return $val;
+        }
+        $mt = $pdo->prepare('SELECT custom_permissions_json FROM merchant_members WHERE merchant_id = ? AND cloud_user_id = ? AND status = "ACTIVE" LIMIT 1');
+        $mt->execute([$merchantId, (int) $user['id']]);
+        $mVal = $mt->fetchColumn();
+        return is_string($mVal) && $mVal !== '' ? $mVal : null;
     }
 
     private static function nextSequence(PDO $pdo, int $merchantId, int $storeId): int
@@ -238,11 +373,53 @@ final class SyncController
     }
 
     /**
-     * Applies a single entity sync mutation with strict financial accounting rules:
-     * - Financial ledgers (SALE, PURCHASE, CUSTOMER_PAYMENT, SUPPLIER_PAYMENT, STOCK_MOVEMENT)
-     *   NEVER allow silent Last-Write-Wins overwrites when an immutable invoice/payment diverges.
-     * - Catalog entities (CATEGORY, PRODUCT, CUSTOMER, SUPPLIER) validate base_version and record conflicts.
+     * @param array<int, array<string, mixed>> $sales
+     * @return array<int, array<string, mixed>>
      */
+    private static function attachSaleItems(PDO $pdo, array $sales): array
+    {
+        if (empty($sales)) {
+            return [];
+        }
+        $ids = array_map(static fn (array $r): int => (int) $r['id'], $sales);
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare("SELECT * FROM pos_sale_items WHERE sale_id IN ({$placeholders}) ORDER BY id ASC");
+        $stmt->execute($ids);
+        $grouped = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $it) {
+            $grouped[(int) $it['sale_id']][] = $it;
+        }
+        foreach ($sales as &$sale) {
+            $sale['items'] = $grouped[(int) $sale['id']] ?? [];
+        }
+        unset($sale);
+        return $sales;
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $purchases
+     * @return array<int, array<string, mixed>>
+     */
+    private static function attachPurchaseItems(PDO $pdo, array $purchases): array
+    {
+        if (empty($purchases)) {
+            return [];
+        }
+        $ids = array_map(static fn (array $r): int => (int) $r['id'], $purchases);
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare("SELECT * FROM pos_purchase_items WHERE purchase_id IN ({$placeholders}) ORDER BY id ASC");
+        $stmt->execute($ids);
+        $grouped = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $it) {
+            $grouped[(int) $it['purchase_id']][] = $it;
+        }
+        foreach ($purchases as &$pur) {
+            $pur['items'] = $grouped[(int) $pur['id']] ?? [];
+        }
+        unset($pur);
+        return $purchases;
+    }
+
     private static function applyEntityOperation(
         PDO $pdo,
         int $merchantId,
@@ -297,7 +474,6 @@ final class SyncController
             return ['status' => 'APPLIED'];
         }
 
-        // Optimistic version check if client provides base_version
         $baseVer = isset($p['base_version']) ? (int) $p['base_version'] : null;
         if ($baseVer !== null && $baseVer > 0) {
             $cur = $pdo->prepare('SELECT version, sell_price_cents, current_stock FROM pos_products WHERE merchant_id = ? AND store_id = ? AND uuid = ? LIMIT 1');
@@ -402,14 +578,15 @@ final class SyncController
     }
 
     /**
-     * Financial Sale Sync:
-     * - Detects invoice_number collisions across distinct UUIDs (multi-device offline numbering collision)
-     *   and flags CONFLICT rather than blindly overwriting an existing invoice (no LWW on financial ledgers).
+     * Financial Sale Sync (Phase 2 Immutability):
+     * - Detects invoice_number collisions across distinct UUIDs -> CONFLICT (no silent LWW).
+     * - Once posted, original total_amount_cents, discount_amount_cents, and line items are IMMUTABLE.
+     * - Only independent lifecycle actions (VOID, SETTLE, RETURN) may update voided/paid status.
      */
     private static function syncSale(PDO $pdo, int $m, int $s, string $deviceId, string $uuid, string $action, array $p, int $seq, int $nowMs): array
     {
         $invoiceNumber = trim((string) ($p['invoice_number'] ?? ''));
-        $checkInv = $pdo->prepare('SELECT id, uuid, total_amount_cents, is_voided FROM pos_sales WHERE merchant_id = ? AND store_id = ? AND invoice_number = ? LIMIT 1');
+        $checkInv = $pdo->prepare('SELECT id, uuid, total_amount_cents, discount_amount_cents, paid_amount_cents, is_voided FROM pos_sales WHERE merchant_id = ? AND store_id = ? AND invoice_number = ? LIMIT 1');
         $checkInv->execute([$m, $s, $invoiceNumber]);
         $byInv = $checkInv->fetch(PDO::FETCH_ASSOC);
 
@@ -425,36 +602,87 @@ final class SyncController
             ];
         }
 
+        // Check if this UUID is already posted in the cloud ledger
+        $existingStmt = $pdo->prepare('SELECT id, invoice_number, total_amount_cents, discount_amount_cents, paid_amount_cents, is_voided FROM pos_sales WHERE merchant_id = ? AND store_id = ? AND uuid = ? LIMIT 1');
+        $existingStmt->execute([$m, $s, $uuid]);
+        $existing = $existingStmt->fetch(PDO::FETCH_ASSOC);
+
         $totalCents = (int) ($p['total_amount'] ?? 0);
         $paidCents = (int) ($p['paid_amount'] ?? 0);
+        $discountCents = (int) ($p['discount_amount'] ?? 0);
         $isVoided = !empty($p['is_voided']) || $action === 'VOID' ? 1 : 0;
 
+        if ($existing) {
+            if ($action === 'VOID') {
+                if ((int) $existing['is_voided'] === 0) {
+                    $pdo->prepare('UPDATE pos_sales SET is_voided = 1, version = version + 1, server_sequence = ?, updated_at_ms = ? WHERE id = ?')
+                        ->execute([$seq, $nowMs, (int) $existing['id']]);
+                    AuditService::notify('ANOMALY', 'WARNING', "إلغاء فاتورة بيع #{$existing['invoice_number']}", "تم إلغاء الفاتورة من الجهاز {$deviceId}", $m, $s, ['sale_uuid' => $uuid]);
+                }
+                return ['status' => 'APPLIED'];
+            }
+
+            if ($action === 'SETTLE') {
+                if ((int) $existing['is_voided'] === 1) {
+                    return [
+                        'status' => 'CONFLICT',
+                        'conflict' => ['reason' => 'POSTED_INVOICE_IMMUTABLE', 'detail' => 'Cannot settle a voided sale invoice.'],
+                    ];
+                }
+                $newPaid = min((int) $existing['total_amount_cents'], max((int) $existing['paid_amount_cents'], $paidCents));
+                $pdo->prepare('UPDATE pos_sales SET paid_amount_cents = ?, payment_method = ?, version = version + 1, server_sequence = ?, updated_at_ms = ? WHERE id = ?')
+                    ->execute([$newPaid, (string) ($p['payment_method'] ?? 'CASH'), $seq, $nowMs, (int) $existing['id']]);
+                return ['status' => 'APPLIED'];
+            }
+
+            if ($action === 'RETURN') {
+                // Return is recorded as an independent stock movement / credit adjustment; original posted invoice remains intact
+                $pdo->prepare('UPDATE pos_sales SET version = version + 1, server_sequence = ?, updated_at_ms = ? WHERE id = ?')
+                    ->execute([$seq, $nowMs, (int) $existing['id']]);
+                return ['status' => 'APPLIED'];
+            }
+
+            // Idempotent migration/replay with unchanged financial values
+            if (
+                in_array($action, ['CREATE', 'UPSERT'], true) &&
+                (int) $existing['total_amount_cents'] === $totalCents &&
+                (int) $existing['discount_amount_cents'] === $discountCents &&
+                (int) $existing['is_voided'] === $isVoided
+            ) {
+                return ['status' => 'DUPLICATE_IGNORED'];
+            }
+
+            // Reject any direct financial tampering or deletion of an already-posted invoice
+            return [
+                'status' => 'CONFLICT',
+                'conflict' => [
+                    'reason' => 'POSTED_INVOICE_IMMUTABLE',
+                    'invoice_number' => $existing['invoice_number'],
+                    'server_total_cents' => (int) $existing['total_amount_cents'],
+                    'incoming_total_cents' => $totalCents,
+                    'detail' => 'Posted invoices cannot be directly altered or deleted; use independent VOID, RETURN, or SETTLE operations.',
+                ],
+            ];
+        }
+
+        // First-time insert of a new sale invoice + immutable line items
         $pdo->prepare(
             'INSERT INTO pos_sales
              (uuid, merchant_id, store_id, local_id, invoice_number, timestamp_ms, cashier_name, customer_uuid, customer_local_id,
               customer_name, total_amount_cents, discount_amount_cents, discount_type, paid_amount_cents, change_amount_cents,
               payment_method, is_voided, device_hardware_id, version, server_sequence, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-             ON DUPLICATE KEY UPDATE
-              total_amount_cents = VALUES(total_amount_cents), discount_amount_cents = VALUES(discount_amount_cents),
-              paid_amount_cents = VALUES(paid_amount_cents), change_amount_cents = VALUES(change_amount_cents),
-              payment_method = VALUES(payment_method), is_voided = VALUES(is_voided),
-              customer_local_id = VALUES(customer_local_id), customer_name = VALUES(customer_name),
-              timestamp_ms = VALUES(timestamp_ms), version = version + 1, server_sequence = VALUES(server_sequence), updated_at_ms = VALUES(updated_at_ms)'
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
         )->execute([
             $uuid, $m, $s, $p['local_id'] ?? null, $invoiceNumber, (int) ($p['timestamp'] ?? $nowMs),
             (string) ($p['cashier_name'] ?? ''), $p['customer_uuid'] ?? null, (int) ($p['customer_id'] ?? 0),
-            (string) ($p['customer_name'] ?? ''), $totalCents, (int) ($p['discount_amount'] ?? 0),
+            (string) ($p['customer_name'] ?? ''), $totalCents, $discountCents,
             (string) ($p['discount_type'] ?? 'VALUE'), $paidCents, (int) ($p['change_amount'] ?? 0),
             (string) ($p['payment_method'] ?? 'CASH'), $isVoided, $deviceId, $seq, $nowMs,
         ]);
 
-        $saleIdStmt = $pdo->prepare('SELECT id FROM pos_sales WHERE merchant_id = ? AND store_id = ? AND uuid = ? LIMIT 1');
-        $saleIdStmt->execute([$m, $s, $uuid]);
-        $saleId = (int) $saleIdStmt->fetchColumn();
+        $saleId = (int) $pdo->lastInsertId();
 
         if (isset($p['items']) && is_array($p['items'])) {
-            $pdo->prepare('DELETE FROM pos_sale_items WHERE sale_id = ?')->execute([$saleId]);
             $insItem = $pdo->prepare(
                 'INSERT INTO pos_sale_items
                  (merchant_id, store_id, sale_id, sale_uuid, product_uuid, product_local_id, product_name, quantity, unit_price_cents, discount_value_cents, total_line_price_cents, unit_cost_cents)
@@ -476,39 +704,89 @@ final class SyncController
                 $amt = number_format($totalCents / 100, 2);
                 AuditService::notify('SALE', 'INFO', "مبيعة جديدة #{$invoiceNumber}", "تمت مزامنة فاتورة بيع بمبلغ {$amt}", $m, $s, ['sale_uuid' => $uuid, 'total_cents' => $totalCents]);
             }
-        } elseif ($action === 'VOID') {
-            AuditService::notify('ANOMALY', 'WARNING', "إلغاء فاتورة بيع #{$invoiceNumber}", "تم إلغاء الفاتورة من الجهاز {$deviceId}", $m, $s, ['sale_uuid' => $uuid]);
         }
 
         return ['status' => 'APPLIED'];
     }
 
+    /**
+     * Financial Purchase Sync (Phase 2 Immutability):
+     * - Once posted, original total_amount_cents and purchase line items are IMMUTABLE.
+     * - Only independent VOID, SETTLE, and RETURN actions may advance invoice lifecycle state.
+     */
     private static function syncPurchase(PDO $pdo, int $m, int $s, string $deviceId, string $uuid, string $action, array $p, int $seq, int $nowMs): array
     {
+        $existingStmt = $pdo->prepare('SELECT id, invoice_number, total_amount_cents, paid_amount_cents, is_voided FROM pos_purchases WHERE merchant_id = ? AND store_id = ? AND uuid = ? LIMIT 1');
+        $existingStmt->execute([$m, $s, $uuid]);
+        $existing = $existingStmt->fetch(PDO::FETCH_ASSOC);
+
+        $totalCents = (int) ($p['total_amount'] ?? 0);
+        $paidCents = (int) ($p['paid_amount'] ?? 0);
         $isVoided = !empty($p['is_voided']) || $action === 'VOID' ? 1 : 0;
+
+        if ($existing) {
+            if ($action === 'VOID') {
+                if ((int) $existing['is_voided'] === 0) {
+                    $pdo->prepare('UPDATE pos_purchases SET is_voided = 1, version = version + 1, server_sequence = ?, updated_at_ms = ? WHERE id = ?')
+                        ->execute([$seq, $nowMs, (int) $existing['id']]);
+                }
+                return ['status' => 'APPLIED'];
+            }
+
+            if ($action === 'SETTLE') {
+                if ((int) $existing['is_voided'] === 1) {
+                    return [
+                        'status' => 'CONFLICT',
+                        'conflict' => ['reason' => 'POSTED_INVOICE_IMMUTABLE', 'detail' => 'Cannot settle a voided purchase invoice.'],
+                    ];
+                }
+                $newPaid = min((int) $existing['total_amount_cents'], max((int) $existing['paid_amount_cents'], $paidCents));
+                $pdo->prepare('UPDATE pos_purchases SET paid_amount_cents = ?, version = version + 1, server_sequence = ?, updated_at_ms = ? WHERE id = ?')
+                    ->execute([$newPaid, $seq, $nowMs, (int) $existing['id']]);
+                return ['status' => 'APPLIED'];
+            }
+
+            if ($action === 'RETURN') {
+                $pdo->prepare('UPDATE pos_purchases SET version = version + 1, server_sequence = ?, updated_at_ms = ? WHERE id = ?')
+                    ->execute([$seq, $nowMs, (int) $existing['id']]);
+                return ['status' => 'APPLIED'];
+            }
+
+            if (
+                in_array($action, ['CREATE', 'UPSERT'], true) &&
+                (int) $existing['total_amount_cents'] === $totalCents &&
+                (int) $existing['is_voided'] === $isVoided
+            ) {
+                return ['status' => 'DUPLICATE_IGNORED'];
+            }
+
+            return [
+                'status' => 'CONFLICT',
+                'conflict' => [
+                    'reason' => 'POSTED_INVOICE_IMMUTABLE',
+                    'invoice_number' => $existing['invoice_number'],
+                    'server_total_cents' => (int) $existing['total_amount_cents'],
+                    'incoming_total_cents' => $totalCents,
+                    'detail' => 'Posted purchase invoices cannot be directly altered or deleted; use independent VOID, RETURN, or SETTLE operations.',
+                ],
+            ];
+        }
+
         $pdo->prepare(
             'INSERT INTO pos_purchases
              (uuid, merchant_id, store_id, local_id, invoice_number, timestamp_ms, supplier_uuid, supplier_local_id,
               supplier_name, total_amount_cents, paid_amount_cents, is_voided, device_hardware_id, version, server_sequence, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-             ON DUPLICATE KEY UPDATE
-              invoice_number = VALUES(invoice_number), supplier_local_id = VALUES(supplier_local_id),
-              supplier_name = VALUES(supplier_name), total_amount_cents = VALUES(total_amount_cents),
-              paid_amount_cents = VALUES(paid_amount_cents), is_voided = VALUES(is_voided),
-              version = version + 1, server_sequence = VALUES(server_sequence), updated_at_ms = VALUES(updated_at_ms)'
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)'
         )->execute([
             $uuid, $m, $s, $p['local_id'] ?? null, (string) ($p['invoice_number'] ?? ''),
             (int) ($p['timestamp'] ?? $nowMs), $p['supplier_uuid'] ?? null, (int) ($p['supplier_id'] ?? 0),
-            (string) ($p['supplier_name'] ?? ''), (int) ($p['total_amount'] ?? 0),
-            (int) ($p['paid_amount'] ?? 0), $isVoided, $deviceId, $seq, $nowMs,
+            (string) ($p['supplier_name'] ?? ''), $totalCents,
+            $paidCents, $isVoided, $deviceId, $seq, $nowMs,
         ]);
 
-        $purStmt = $pdo->prepare('SELECT id FROM pos_purchases WHERE merchant_id = ? AND store_id = ? AND uuid = ? LIMIT 1');
-        $purStmt->execute([$m, $s, $uuid]);
-        $purId = (int) $purStmt->fetchColumn();
+        $purId = (int) $pdo->lastInsertId();
 
         if (isset($p['items']) && is_array($p['items'])) {
-            $pdo->prepare('DELETE FROM pos_purchase_items WHERE purchase_id = ?')->execute([$purId]);
             $ins = $pdo->prepare(
                 'INSERT INTO pos_purchase_items (merchant_id, store_id, purchase_id, purchase_uuid, product_uuid, product_local_id, product_name, quantity, unit_price_cents)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
@@ -525,7 +803,6 @@ final class SyncController
 
     private static function syncStockMovement(PDO $pdo, int $m, int $s, string $uuid, array $p, int $seq, int $nowMs): array
     {
-        // Append-only ledger: INSERT IGNORE preserves immutability
         $pdo->prepare(
             'INSERT IGNORE INTO pos_stock_movements
              (uuid, merchant_id, store_id, local_id, product_uuid, product_local_id, product_name, type, quantity, timestamp_ms, notes, reference_type, reference_id, server_sequence)

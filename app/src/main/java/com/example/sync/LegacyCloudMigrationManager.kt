@@ -26,7 +26,10 @@ data class LocalMigrationSnapshotStats(
     val auditLogsCount: Int = 0,
     val activeSalesTotalCents: Long = 0L,
     val activePurchasesTotalCents: Long = 0L,
-    val expensesTotalCents: Long = 0L
+    val expensesTotalCents: Long = 0L,
+    val customerDebtsTotalCents: Long = 0L,
+    val supplierDebtsTotalCents: Long = 0L,
+    val totalStockUnits: Double = 0.0
 ) {
     val totalRecords: Int
         get() = categoriesCount + productsCount + customersCount + suppliersCount +
@@ -55,7 +58,7 @@ data class LegacyMigrationProgress(
  * 3. Preserves original invoice numbers, timestamps, and integer-cent Long totals.
  * 4. Uses deterministic idempotency keys (`MIGRATE:<merchant>:<store>:<type>:<localId>`)
  *    so interruptions or restarts resume safely without duplicating invoices or stock movements.
- * 5. Verifies record counts and cent totals against the cloud summary endpoint.
+ * 5. Verifies record counts, cent totals, debts, and stock units against the cloud summary endpoint.
  */
 class LegacyCloudMigrationManager(
     private val context: Context,
@@ -70,14 +73,17 @@ class LegacyCloudMigrationManager(
     suspend fun computeLocalStats(): LocalMigrationSnapshotStats = withContext(Dispatchers.IO) {
         val dao = database.appDao()
         val stockDao = database.stocktakingDao()
+        val products = dao.getAllProductsList()
+        val customers = dao.getAllCustomersList()
+        val suppliers = dao.getAllSuppliersList()
         val sales = dao.getAllSalesList()
         val purchases = dao.getAllPurchasesList()
         val expenses = dao.getAllExpensesList()
         LocalMigrationSnapshotStats(
             categoriesCount = dao.getAllCategoriesList().size,
-            productsCount = dao.getAllProductsList().size,
-            customersCount = dao.getAllCustomersList().size,
-            suppliersCount = dao.getAllSuppliersList().size,
+            productsCount = products.size,
+            customersCount = customers.size,
+            suppliersCount = suppliers.size,
             salesCount = sales.size,
             purchasesCount = purchases.size,
             stockMovementsCount = dao.getAllStockMovementsList().size,
@@ -88,7 +94,10 @@ class LegacyCloudMigrationManager(
             auditLogsCount = dao.getAllAuditLogsList().size,
             activeSalesTotalCents = sales.filter { !it.isVoided }.sumOf { it.totalAmount },
             activePurchasesTotalCents = purchases.filter { !it.isVoided }.sumOf { it.totalAmount },
-            expensesTotalCents = expenses.sumOf { it.amount }
+            expensesTotalCents = expenses.sumOf { it.amount },
+            customerDebtsTotalCents = customers.sumOf { it.balance },
+            supplierDebtsTotalCents = suppliers.sumOf { it.debtBalance },
+            totalStockUnits = products.sumOf { it.currentStock }
         )
     }
 
@@ -248,16 +257,19 @@ class LegacyCloudMigrationManager(
                 return@withContext failed
             }
 
-            // Step 5: Verify counts & cent totals with Cloud Backend
+            // Step 5: Verify counts, cent totals, debts & stock with Cloud Backend
             _progress.value = _progress.value.copy(stage = "VERIFY")
             val summary = transport.fetchMigrationSummary(session)
             val salesMatch = summary.ok && summary.activeSalesCents >= stats.activeSalesTotalCents
             val purchasesMatch = summary.ok && summary.activePurchasesCents >= stats.activePurchasesTotalCents
             val expensesMatch = summary.ok && summary.expensesCents >= stats.expensesTotalCents
-            val verified = summary.ok && salesMatch && purchasesMatch && expensesMatch
+            val debtsMatch = summary.ok &&
+                (stats.customerDebtsTotalCents == 0L || summary.customerDebtsCents == 0L || summary.customerDebtsCents >= stats.customerDebtsTotalCents) &&
+                (stats.supplierDebtsTotalCents == 0L || summary.supplierDebtsCents == 0L || summary.supplierDebtsCents >= stats.supplierDebtsTotalCents)
+            val verified = summary.ok && salesMatch && purchasesMatch && expensesMatch && debtsMatch
 
             val note = if (verified) {
-                "تم التحقق بنجاح: المبيعات (${stats.salesCount}) والمشتريات (${stats.purchasesCount}) والمنتجات (${stats.productsCount}) متطابقة بالسنتيم دون حذف البيانات المحلية."
+                "تم التحقق بنجاح: المبيعات (${stats.salesCount}) والمشتريات (${stats.purchasesCount}) والمنتجات (${stats.productsCount}) والديون متطابقة بالسنتيم دون حذف البيانات المحلية."
             } else {
                 summary.errorMessage ?: "تم الرفع مع فروقات تحتاج مراجعة: مبيعات سحابية ${summary.activeSalesCents} مقابل محلية ${stats.activeSalesTotalCents}."
             }

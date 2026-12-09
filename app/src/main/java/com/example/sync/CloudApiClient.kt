@@ -61,6 +61,7 @@ data class CloudPullResponse(
     val errorCode: String? = null,
     val errorMessage: String? = null,
     val nextCursor: Long = 0L,
+    val hasMore: Boolean = false,
     val deltasJson: JSONObject = JSONObject()
 )
 
@@ -68,8 +69,14 @@ data class CloudMigrationSummaryResponse(
     val ok: Boolean,
     val counts: Map<String, Int> = emptyMap(),
     val activeSalesCents: Long = 0L,
+    val paidSalesCents: Long = 0L,
     val activePurchasesCents: Long = 0L,
+    val paidPurchasesCents: Long = 0L,
     val expensesCents: Long = 0L,
+    val customerDebtsCents: Long = 0L,
+    val supplierDebtsCents: Long = 0L,
+    val netCashFlowCents: Long = 0L,
+    val totalStockUnits: Double = 0.0,
     val errorMessage: String? = null
 )
 
@@ -101,6 +108,9 @@ interface CloudSyncTransport {
     ): CloudPullResponse
 
     suspend fun fetchMigrationSummary(session: CloudSession): CloudMigrationSummaryResponse
+
+    suspend fun fetchReconciliation(session: CloudSession): CloudMigrationSummaryResponse =
+        fetchMigrationSummary(session)
 
     suspend fun logout(session: CloudSession)
 }
@@ -136,6 +146,13 @@ internal interface RmPosCloudRetrofitApi {
 
     @GET("api/v1/sync/migration-summary")
     suspend fun migrationSummary(
+        @Header("Authorization") bearer: String,
+        @Query("merchant_id") merchantId: String,
+        @Query("store_id") storeId: String
+    ): Response<ResponseBody>
+
+    @GET("api/v1/sync/reconcile")
+    suspend fun reconcile(
         @Header("Authorization") bearer: String,
         @Query("merchant_id") merchantId: String,
         @Query("store_id") storeId: String
@@ -336,11 +353,45 @@ class RetrofitCloudSyncTransport(
                 ok = true,
                 httpCode = resp.code(),
                 nextCursor = json.optLong("next_cursor", sinceSequence),
+                hasMore = json.optBoolean("has_more", false),
                 deltasJson = json.optJSONObject("deltas") ?: JSONObject()
             )
         } catch (t: Throwable) {
             CloudPullResponse(ok = false, httpCode = 0, errorCode = "NETWORK_ERROR", errorMessage = t.message ?: "Network error")
         }
+    }
+
+    private fun parseFinancialSummaryResponse(resp: Response<ResponseBody>): CloudMigrationSummaryResponse {
+        val raw = resp.body()?.string() ?: resp.errorBody()?.string().orEmpty()
+        val json = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+        if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
+            return CloudMigrationSummaryResponse(
+                ok = false,
+                errorMessage = json.optString("message", "Verification failed (${resp.code()})")
+            )
+        }
+        val countsObj = json.optJSONObject("counts") ?: JSONObject()
+        val counts = mutableMapOf<String, Int>()
+        val keys = countsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            counts[k] = countsObj.optInt(k, 0)
+        }
+        val totalsObj = json.optJSONObject("totals_cents") ?: JSONObject()
+        val invObj = json.optJSONObject("inventory") ?: JSONObject()
+        return CloudMigrationSummaryResponse(
+            ok = true,
+            counts = counts,
+            activeSalesCents = totalsObj.optLong("active_sales_cents", 0L),
+            paidSalesCents = totalsObj.optLong("paid_sales_cents", 0L),
+            activePurchasesCents = totalsObj.optLong("active_purchases_cents", 0L),
+            paidPurchasesCents = totalsObj.optLong("paid_purchases_cents", 0L),
+            expensesCents = totalsObj.optLong("expenses_cents", 0L),
+            customerDebtsCents = totalsObj.optLong("customer_debts_cents", 0L),
+            supplierDebtsCents = totalsObj.optLong("supplier_debts_cents", 0L),
+            netCashFlowCents = totalsObj.optLong("net_cash_flow_cents", 0L),
+            totalStockUnits = invObj.optDouble("total_stock_units", 0.0)
+        )
     }
 
     override suspend fun fetchMigrationSummary(session: CloudSession): CloudMigrationSummaryResponse = withContext(Dispatchers.IO) {
@@ -351,29 +402,21 @@ class RetrofitCloudSyncTransport(
                 val refreshed = sessionStore.load()
                 resp = api.migrationSummary("Bearer ${refreshed.accessToken}", refreshed.activeMerchantId, refreshed.activeStoreId)
             }
-            val raw = resp.body()?.string() ?: resp.errorBody()?.string().orEmpty()
-            val json = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
-            if (!resp.isSuccessful || !json.optBoolean("ok", false)) {
-                return@withContext CloudMigrationSummaryResponse(
-                    ok = false,
-                    errorMessage = json.optString("message", "Verification failed (${resp.code()})")
-                )
+            parseFinancialSummaryResponse(resp)
+        } catch (t: Throwable) {
+            CloudMigrationSummaryResponse(ok = false, errorMessage = t.message ?: "Network error")
+        }
+    }
+
+    override suspend fun fetchReconciliation(session: CloudSession): CloudMigrationSummaryResponse = withContext(Dispatchers.IO) {
+        try {
+            val api = buildApi(session.serverUrl)
+            var resp = api.reconcile("Bearer ${session.accessToken}", session.activeMerchantId, session.activeStoreId)
+            if (resp.code() == 401 && refreshTokens(api, session)) {
+                val refreshed = sessionStore.load()
+                resp = api.reconcile("Bearer ${refreshed.accessToken}", refreshed.activeMerchantId, refreshed.activeStoreId)
             }
-            val countsObj = json.optJSONObject("counts") ?: JSONObject()
-            val counts = mutableMapOf<String, Int>()
-            val keys = countsObj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                counts[k] = countsObj.optInt(k, 0)
-            }
-            val totalsObj = json.optJSONObject("totals_cents") ?: JSONObject()
-            CloudMigrationSummaryResponse(
-                ok = true,
-                counts = counts,
-                activeSalesCents = totalsObj.optLong("active_sales_cents", 0L),
-                activePurchasesCents = totalsObj.optLong("active_purchases_cents", 0L),
-                expensesCents = totalsObj.optLong("expenses_cents", 0L)
-            )
+            parseFinancialSummaryResponse(resp)
         } catch (t: Throwable) {
             CloudMigrationSummaryResponse(ok = false, errorMessage = t.message ?: "Network error")
         }

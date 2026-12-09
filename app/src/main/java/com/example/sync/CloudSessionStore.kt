@@ -48,20 +48,37 @@ data class CloudSession(
 /**
  * Persists RM.POS Cloud SaaS authentication & active tenant/store binding separately
  * from local PIN authentication and SQLCipher encryption keys.
+ *
+ * SECURITY (Phase 3): Access & Refresh JWT tokens are encrypted via [SecureTokenCipher]
+ * (Android Keystore AES-256-GCM) before being persisted to SharedPreferences.
  */
 class CloudSessionStore(context: Context) {
 
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): CloudSession {
         val defaultUrl = BuildConfig.CLOUD_API_BASE_URL.trim()
         val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
         val memberships = parseMemberships(prefs.getString(KEY_MEMBERSHIPS_JSON, null))
+
+        val rawAccess = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty()
+        val rawRefresh = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty()
+        val accessToken = com.example.security.SecureTokenCipher.decrypt(appContext, rawAccess)
+        val refreshToken = com.example.security.SecureTokenCipher.decrypt(appContext, rawRefresh)
+
+        // Transparently upgrade any legacy plaintext tokens to AES-256-GCM ciphertext
+        if ((rawAccess.isNotBlank() && !com.example.security.SecureTokenCipher.isEncryptedFormat(rawAccess)) ||
+            (rawRefresh.isNotBlank() && !com.example.security.SecureTokenCipher.isEncryptedFormat(rawRefresh))
+        ) {
+            updateTokens(accessToken, refreshToken)
+        }
+
         return CloudSession(
             serverUrl = savedUrl.ifBlank { defaultUrl },
-            accessToken = prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty(),
-            refreshToken = prefs.getString(KEY_REFRESH_TOKEN, "").orEmpty(),
+            accessToken = accessToken,
+            refreshToken = refreshToken,
             userEmail = prefs.getString(KEY_USER_EMAIL, "").orEmpty(),
             userFullName = prefs.getString(KEY_USER_FULL_NAME, "").orEmpty(),
             platformRole = prefs.getString(KEY_PLATFORM_ROLE, "").orEmpty(),
@@ -78,10 +95,12 @@ class CloudSessionStore(context: Context) {
     }
 
     fun saveSession(session: CloudSession) {
+        val encAccess = com.example.security.SecureTokenCipher.encrypt(appContext, session.accessToken)
+        val encRefresh = com.example.security.SecureTokenCipher.encrypt(appContext, session.refreshToken)
         prefs.edit()
             .putString(KEY_SERVER_URL, normalizeBaseUrl(session.serverUrl))
-            .putString(KEY_ACCESS_TOKEN, session.accessToken)
-            .putString(KEY_REFRESH_TOKEN, session.refreshToken)
+            .putString(KEY_ACCESS_TOKEN, encAccess)
+            .putString(KEY_REFRESH_TOKEN, encRefresh)
             .putString(KEY_USER_EMAIL, session.userEmail)
             .putString(KEY_USER_FULL_NAME, session.userFullName)
             .putString(KEY_PLATFORM_ROLE, session.platformRole)
@@ -98,9 +117,11 @@ class CloudSessionStore(context: Context) {
     }
 
     fun updateTokens(accessToken: String, refreshToken: String) {
+        val encAccess = com.example.security.SecureTokenCipher.encrypt(appContext, accessToken)
+        val encRefresh = com.example.security.SecureTokenCipher.encrypt(appContext, refreshToken)
         prefs.edit()
-            .putString(KEY_ACCESS_TOKEN, accessToken)
-            .putString(KEY_REFRESH_TOKEN, refreshToken)
+            .putString(KEY_ACCESS_TOKEN, encAccess)
+            .putString(KEY_REFRESH_TOKEN, encRefresh)
             .putBoolean(KEY_ACCOUNT_SUSPENDED, false)
             .apply()
     }

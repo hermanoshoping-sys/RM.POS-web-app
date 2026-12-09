@@ -74,6 +74,7 @@ try {
     if ($method === 'POST' && $path === '/api/v1/sync/push') SyncController::push();
     if ($method === 'GET' && $path === '/api/v1/sync/pull') SyncController::pull();
     if ($method === 'GET' && $path === '/api/v1/sync/migration-summary') SyncController::verifyMigrationSummary();
+    if ($method === 'GET' && $path === '/api/v1/sync/reconcile') SyncController::reconcile();
 
     // --- COMMERCE, DASHBOARD, FINANCE, AUDIT, NOTIFICATIONS, SETTINGS ---
     if ($method === 'GET' && $path === '/api/v1/dashboard') CommerceController::dashboard();
